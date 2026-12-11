@@ -1,4 +1,11 @@
 ---
+# The gate only makes sense while the seat is being built. AgnosticD plays the
+# workloads list in reverse on destroy and this role has no tasks/destroy.yml,
+# so main.yml runs again with ACTION=destroy. Polling the Showroom readiness
+# endpoint while the Showroom is being torn down can never succeed: each
+# attempt blocks on the uri timeout for up to 15 minutes, so the retry loop
+# burns the entire AAP job timeout (3h) and the destroy is killed mid-play
+# instead of failing with a message. Every task below is skipped on destroy.
 - name: Readiness gate is enabled
   ansible.builtin.set_fact:
     _lb2142_gate_url: >-
@@ -8,11 +15,14 @@
       {{ lb2142_readiness_gate_failure_markers | map('regex_escape') | join('|') }}
     _lb2142_gate_success_regex: >-
       {{ lb2142_readiness_gate_success_marker | regex_escape }}
+  when: ACTION | default('provision') != 'destroy'
 
 - name: Skip the readiness gate
   ansible.builtin.debug:
     msg: "lb2142_readiness_gate_enabled is false; not gating provisioning."
-  when: not (lb2142_readiness_gate_enabled | bool)
+  when:
+    - not (lb2142_readiness_gate_enabled | bool)
+    - ACTION | default('provision') != 'destroy'
 
 - name: Poll the Showroom readiness endpoint
   ansible.builtin.uri:
@@ -36,7 +46,9 @@
     ((_lb2142_gate.content | default('')) | regex_search(_lb2142_gate_failure_regex)) is none
   retries: "{{ lb2142_readiness_gate_retries }}"
   delay: "{{ lb2142_readiness_gate_delay }}"
-  when: lb2142_readiness_gate_enabled | bool
+  when:
+    - lb2142_readiness_gate_enabled | bool
+    - ACTION | default('provision') != 'destroy'
 
 - name: Explain the readiness gate result
   ansible.builtin.fail:
@@ -60,6 +72,7 @@
       {% endif %}
   when:
     - lb2142_readiness_gate_enabled | bool
+    - ACTION | default('provision') != 'destroy'
     - (_lb2142_gate.status | default(0) != 200) or
       ((_lb2142_gate.content | default('') | regex_search(_lb2142_gate_success_regex)) is none) or
       (((_lb2142_gate.content | default('')) | regex_search(_lb2142_gate_failure_regex)) is not none)
@@ -67,4 +80,6 @@
 - name: Readiness gate passed
   ansible.builtin.debug:
     msg: "LB2142 tenant is ready: {{ _lb2142_gate_url }}"
-  when: lb2142_readiness_gate_enabled | bool
+  when:
+    - lb2142_readiness_gate_enabled | bool
+    - ACTION | default('provision') != 'destroy'
