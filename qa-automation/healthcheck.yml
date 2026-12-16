@@ -61,12 +61,14 @@
     # Expected documents per knowledge base. Source:
     # https://github.com/rh-ai-quickstart/RAG (main) -> notebooks/<kb>.
     # A store with fewer documents is a partial ingest, not a pass.
+    # techsupport has 9 files upstream, but the ingestion pipeline skips the
+    # CloudSync Mac .docx because the same document is also there as a PDF.
     expected_documents:
       hr-vector-db-v1-0: 1
       legal-vector-db-v1-0: 1
       sales-vector-db-v1-0: 1
       procurement-vector-db-v1-0: 1
-      techsupport-vector-db-v1-0: 9
+      techsupport-vector-db-v1-0: 8
     models_expected:
       - gpt-oss-120b
       - llama-scout-17b

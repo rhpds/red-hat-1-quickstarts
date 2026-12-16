@@ -127,6 +127,13 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
         input_files = ast.literal_eval(os.getenv("URLS", "[]"))
     else:
         input_files = [str(p) for p in Path(input_dir.path).iterdir() if p.is_file()]
+        # Llama Stack cannot extract text from .docx, so attaching one always
+        # fails. Upstream ships each .docx next to a PDF of the same document;
+        # skip the .docx when that PDF is there.
+        pdf_stems = {Path(f).stem for f in input_files if f.lower().endswith(".pdf")}
+        for f in [f for f in input_files if f.lower().endswith(".docx") and Path(f).stem in pdf_stems]:
+            print(f"Skipping {os.path.basename(f)}: same document is ingested as PDF")
+            input_files.remove(f)
     if not input_files:
         raise RuntimeError("No input files found")
     print(f"Input files: {input_files}")
@@ -237,7 +244,10 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
                 'file_id': file_response.id,
                 'source': os.path.basename(file_path),
             })
-            print(f"Uploaded and attached file {i+1}/{len(input_files)}: {os.path.basename(file_path)}")
+            if status in ("completed", "in_progress"):
+                print(f"Uploaded and attached file {i+1}/{len(input_files)}: {name}")
+            else:
+                print(f"Uploaded file {i+1}/{len(input_files)} but could not attach it: {name}")
 
         # Wait for all files to be processed
         print("Waiting for all files to be processed...")
