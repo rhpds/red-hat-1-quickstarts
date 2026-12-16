@@ -111,10 +111,13 @@ def fetch_from_github(output_dir: Output[Dataset]):
 def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_user: str):
     import ast
     import os
+    import random
     import time
     from pathlib import Path
 
     from llama_stack_client import APIStatusError, LlamaStackClient
+
+    ATTACH_ATTEMPTS = 8
 
     vector_store_name = os.getenv("VECTOR_STORE_NAME")
 
@@ -173,11 +176,19 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
             # On a fresh Llama Stack the first upload can arrive before its
             # files table exists and come back as a 500 ("no such table:
             # openai_files"). A failed upload stores nothing, so try again.
+            # Llama Stack sends the filename back in a latin-1 HTTP header
+            # when it reads the file for embedding, so a name with an en dash
+            # ("Laptop–Linux...") fails every time. Upload under a plain name.
+            upload_name = os.path.basename(file_path).translate(
+                {0x2013: "-", 0x2014: "-", 0x2018: "'", 0x2019: "'", 0x201C: "'", 0x201D: "'"})
+            upload_name = "".join(c if ord(c) < 256 else "_" for c in upload_name)
+            if upload_name != os.path.basename(file_path):
+                print(f"Uploading {os.path.basename(file_path)} as {upload_name}")
             for attempt in range(1, 6):
                 try:
                     with open(file_path, 'rb') as file_content:
                         file_response = client.files.create(
-                            file=file_content,
+                            file=(upload_name, file_content),
                             purpose="assistants"
                         )
                     break
@@ -187,10 +198,40 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
                     print(f"Upload of {os.path.basename(file_path)} failed ({e.status_code}), retrying in {attempt * 5}s")
                     time.sleep(attempt * 5)
 
-            client.vector_stores.files.create(
-                vector_store_id=vector_store_id,
-                file_id=file_response.id,
-            )
+            # Llama Stack embeds the whole document inside this call. When
+            # several pipelines attach at once, the inline embedding model can
+            # trip over its shared rotary cache ("size of tensor a ... must
+            # match") and the file comes back "failed". A later try usually
+            # goes through. An attached file id is skipped on re-attach, so
+            # drop the failed attachment first. The jitter keeps pipelines
+            # that failed together from retrying together.
+            name = os.path.basename(file_path)
+            for attempt in range(1, ATTACH_ATTEMPTS + 1):
+                try:
+                    status = client.vector_stores.files.create(
+                        vector_store_id=vector_store_id,
+                        file_id=file_response.id,
+                    ).status
+                except APIStatusError as e:
+                    if e.status_code < 500:
+                        raise
+                    status = f"error {e.status_code}"
+                if status in ("completed", "in_progress"):
+                    break
+                if attempt == ATTACH_ATTEMPTS:
+                    print(f"Attach of {name} still {status} after {attempt} attempts")
+                    break
+                delay = min(attempt * 5, 30) + random.uniform(0, 5)
+                print(f"Attach of {name} {status} (attempt {attempt}/{ATTACH_ATTEMPTS}), retrying in {delay:.0f}s")
+                try:
+                    client.vector_stores.files.delete(
+                        vector_store_id=vector_store_id,
+                        file_id=file_response.id,
+                    )
+                except APIStatusError as e:
+                    if e.status_code != 404:
+                        raise
+                time.sleep(delay)
 
             uploaded_files.append({
                 'file_id': file_response.id,
@@ -200,6 +241,7 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
 
         # Wait for all files to be processed
         print("Waiting for all files to be processed...")
+        failed_files = []
         for file_info in uploaded_files:
             while True:
                 status_response = client.vector_stores.files.retrieve(
@@ -212,14 +254,20 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
                     break
                 elif status_response.status == "failed":
                     print(f"Warning: File {file_info['source']} failed to process: {status_response.last_error}")
+                    failed_files.append(file_info['source'])
                     break
                 elif status_response.status == "in_progress":
                     print(f"File {file_info['source']} still processing...")
                     time.sleep(1)
                 else:
                     print(f"Unknown status for file {file_info['source']}: {status_response.status}")
+                    failed_files.append(file_info['source'])
                     break
 
+        # A failed file leaves the knowledge base incomplete, so fail the
+        # step rather than reporting the run as succeeded.
+        if failed_files:
+            raise RuntimeError(f"{len(failed_files)} of {len(uploaded_files)} files failed: {', '.join(failed_files)}")
         print(f"Successfully uploaded and processed {len(uploaded_files)} files to vector store")
 
     except Exception as e:
