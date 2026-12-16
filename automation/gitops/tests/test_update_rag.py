@@ -203,6 +203,7 @@ class RefreshTests(unittest.TestCase):
         self.assertIn(b"client.vector_stores.files.delete(", tasks)
         self.assertIn(b"file=(upload_name, file_content)", tasks)
         self.assertIn(b"if failed_files:", tasks)
+        self.assertIn(b"Path(f).stem in pdf_stems", tasks)
         before = archive.read_bytes()
         update_rag.patch_ingestion_pipeline_tasks(chart)
         self.assertEqual(before, archive.read_bytes())
