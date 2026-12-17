@@ -115,7 +115,7 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
     import time
     from pathlib import Path
 
-    from llama_stack_client import APIStatusError, LlamaStackClient
+    from llama_stack_client import APIConnectionError, APIStatusError, APITimeoutError, LlamaStackClient
 
     ATTACH_ATTEMPTS = 8
 
@@ -175,104 +175,164 @@ def store_documents(llamastack_base_url: str, input_dir: Input[Dataset], auth_us
         print(f"Failed to create vector store: {error_message}")
         raise Exception(f"Vector store creation failed: {error_message}")
 
+    def wait_for_llama_stack(why):
+        # A crashed Llama Stack restarts and reloads its models, which takes a
+        # few minutes. Anything in flight is lost, so wait and redo it.
+        print(f"Llama Stack unreachable ({why}); waiting for it to come back")
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            time.sleep(15)
+            try:
+                client.models.list()
+                print("Llama Stack is back")
+                return
+            except (APIConnectionError, APITimeoutError, APIStatusError):
+                pass
+        raise RuntimeError("Llama Stack did not come back within 15 minutes")
+
+    def warm_up(model):
+        # The inline embedding model grows a shared rotary cache the first
+        # time it sees a longer input. While it grows, parallel embeddings
+        # can collide ("size of tensor a ... must match"). One input longer
+        # than any chunk grows it to full size before the real documents.
+        text = "warm up the embedding model " * 200
+        for attempt in range(1, 6):
+            try:
+                client.embeddings.create(model=model, input=[text])
+                print(f"Embedding model {model} warmed up")
+                return
+            except (APIConnectionError, APITimeoutError):
+                wait_for_llama_stack("warm-up")
+            except APIStatusError as e:
+                print(f"Warm-up attempt {attempt} failed ({e.status_code}), retrying")
+                time.sleep(5 + random.uniform(0, 5))
+        print("Warm-up did not succeed; continuing, the attach retries cover it")
+
+    def upload(file_path):
+        # Llama Stack sends the filename back in a latin-1 HTTP header when it
+        # reads the file for embedding, so a name with an en dash
+        # ("Laptop–Linux...") fails every time. Upload under a plain name.
+        upload_name = os.path.basename(file_path).translate(
+            {0x2013: "-", 0x2014: "-", 0x2018: "'", 0x2019: "'", 0x201C: "'", 0x201D: "'"})
+        upload_name = "".join(c if ord(c) < 256 else "_" for c in upload_name)
+        if upload_name != os.path.basename(file_path):
+            print(f"Uploading {os.path.basename(file_path)} as {upload_name}")
+        # On a fresh Llama Stack the first upload can arrive before its files
+        # table exists and come back as a 500 ("no such table: openai_files").
+        for attempt in range(1, 6):
+            try:
+                with open(file_path, 'rb') as file_content:
+                    return client.files.create(file=(upload_name, file_content), purpose="assistants").id
+            except (APIConnectionError, APITimeoutError):
+                wait_for_llama_stack(f"upload of {upload_name}")
+            except APIStatusError as e:
+                if e.status_code < 500 or attempt == 5:
+                    raise
+                print(f"Upload of {upload_name} failed ({e.status_code}), retrying in {attempt * 5}s")
+                time.sleep(attempt * 5)
+        raise RuntimeError(f"Could not upload {upload_name}")
+
+    def detach(file_id):
+        # An attached file id is skipped on re-attach, so drop a failed (or,
+        # after a crash, stuck in_progress) attachment before trying again.
+        try:
+            client.vector_stores.files.delete(vector_store_id=vector_store_id, file_id=file_id)
+        except APIStatusError as e:
+            if e.status_code != 404:
+                raise
+        except (APIConnectionError, APITimeoutError):
+            wait_for_llama_stack("detach")
+
+    def attach(file_path, file_id, attempts):
+        """Attach one file, retrying failures. Returns (file_id, status)."""
+        name = os.path.basename(file_path)
+        status = "not attached"
+        for attempt in range(1, attempts + 1):
+            if file_id is None:
+                file_id = upload(file_path)
+            try:
+                status = client.vector_stores.files.create(
+                    vector_store_id=vector_store_id, file_id=file_id).status
+            except (APIConnectionError, APITimeoutError) as e:
+                # Llama Stack crashed or hung mid-embedding.
+                status = f"lost ({type(e).__name__})"
+                wait_for_llama_stack(f"attach of {name}")
+            except APIStatusError as e:
+                if e.status_code == 404:
+                    file_id, status = None, "file missing"  # upload it again
+                elif e.status_code < 500:
+                    raise
+                else:
+                    status = f"error {e.status_code}"
+            if status == "completed":
+                return file_id, status
+            if attempt == attempts:
+                break
+            delay = min(attempt * 5, 30) + random.uniform(0, 5)
+            print(f"Attach of {name} {status} (attempt {attempt}/{attempts}), retrying in {delay:.0f}s")
+            if file_id is not None:
+                detach(file_id)
+            time.sleep(delay)
+        print(f"Attach of {name} still {status} after {attempts} attempts")
+        return file_id, status
+
+    def final_status(file_id):
+        # Attach waits for the embedding, so a file is normally done by now.
+        # One left in_progress for 10 minutes was orphaned by a crash.
+        deadline = time.time() + 600
+        while True:
+            try:
+                status = client.vector_stores.files.retrieve(
+                    vector_store_id=vector_store_id, file_id=file_id).status
+            except (APIConnectionError, APITimeoutError):
+                wait_for_llama_stack("status check")
+                continue
+            except APIStatusError as e:
+                if e.status_code == 404:
+                    return "missing"
+                raise
+            if status != "in_progress" or time.time() > deadline:
+                return status
+            time.sleep(5)
+
     # Upload files and attach to vector store
     try:
+        model = (getattr(vector_store, "metadata", None) or {}).get("embedding_model")
+        if model:
+            warm_up(model)
+
         print(f"Uploading {len(input_files)} files")
-        uploaded_files = []
+        files = {}  # file_path -> file_id
         for i, file_path in enumerate(input_files):
-            # On a fresh Llama Stack the first upload can arrive before its
-            # files table exists and come back as a 500 ("no such table:
-            # openai_files"). A failed upload stores nothing, so try again.
-            # Llama Stack sends the filename back in a latin-1 HTTP header
-            # when it reads the file for embedding, so a name with an en dash
-            # ("Laptop–Linux...") fails every time. Upload under a plain name.
-            upload_name = os.path.basename(file_path).translate(
-                {0x2013: "-", 0x2014: "-", 0x2018: "'", 0x2019: "'", 0x201C: "'", 0x201D: "'"})
-            upload_name = "".join(c if ord(c) < 256 else "_" for c in upload_name)
-            if upload_name != os.path.basename(file_path):
-                print(f"Uploading {os.path.basename(file_path)} as {upload_name}")
-            for attempt in range(1, 6):
-                try:
-                    with open(file_path, 'rb') as file_content:
-                        file_response = client.files.create(
-                            file=(upload_name, file_content),
-                            purpose="assistants"
-                        )
-                    break
-                except APIStatusError as e:
-                    if e.status_code < 500 or attempt == 5:
-                        raise
-                    print(f"Upload of {os.path.basename(file_path)} failed ({e.status_code}), retrying in {attempt * 5}s")
-                    time.sleep(attempt * 5)
-
-            # Llama Stack embeds the whole document inside this call. When
-            # several pipelines attach at once, the inline embedding model can
-            # trip over its shared rotary cache ("size of tensor a ... must
-            # match") and the file comes back "failed". A later try usually
-            # goes through. An attached file id is skipped on re-attach, so
-            # drop the failed attachment first. The jitter keeps pipelines
-            # that failed together from retrying together.
+            files[file_path], status = attach(file_path, None, ATTACH_ATTEMPTS)
             name = os.path.basename(file_path)
-            for attempt in range(1, ATTACH_ATTEMPTS + 1):
-                try:
-                    status = client.vector_stores.files.create(
-                        vector_store_id=vector_store_id,
-                        file_id=file_response.id,
-                    ).status
-                except APIStatusError as e:
-                    if e.status_code < 500:
-                        raise
-                    status = f"error {e.status_code}"
-                if status in ("completed", "in_progress"):
-                    break
-                if attempt == ATTACH_ATTEMPTS:
-                    print(f"Attach of {name} still {status} after {attempt} attempts")
-                    break
-                delay = min(attempt * 5, 30) + random.uniform(0, 5)
-                print(f"Attach of {name} {status} (attempt {attempt}/{ATTACH_ATTEMPTS}), retrying in {delay:.0f}s")
-                try:
-                    client.vector_stores.files.delete(
-                        vector_store_id=vector_store_id,
-                        file_id=file_response.id,
-                    )
-                except APIStatusError as e:
-                    if e.status_code != 404:
-                        raise
-                time.sleep(delay)
-
-            uploaded_files.append({
-                'file_id': file_response.id,
-                'source': os.path.basename(file_path),
-            })
-            if status in ("completed", "in_progress"):
+            if status == "completed":
                 print(f"Uploaded and attached file {i+1}/{len(input_files)}: {name}")
             else:
-                print(f"Uploaded file {i+1}/{len(input_files)} but could not attach it: {name}")
+                print(f"Uploaded file {i+1}/{len(input_files)} but could not attach it yet: {name}")
 
-        # Wait for all files to be processed
         print("Waiting for all files to be processed...")
-        failed_files = []
-        for file_info in uploaded_files:
-            while True:
-                status_response = client.vector_stores.files.retrieve(
-                    vector_store_id=vector_store_id,
-                    file_id=file_info['file_id']
-                )
+        failed = [f for f, fid in files.items() if fid is None or final_status(fid) != "completed"]
 
-                if status_response.status == "completed":
-                    print(f"File {file_info['source']} processed successfully")
-                    break
-                elif status_response.status == "failed":
-                    print(f"Warning: File {file_info['source']} failed to process: {status_response.last_error}")
-                    failed_files.append(file_info['source'])
-                    break
-                elif status_response.status == "in_progress":
-                    print(f"File {file_info['source']} still processing...")
-                    time.sleep(1)
-                else:
-                    print(f"Unknown status for file {file_info['source']}: {status_response.status}")
-                    failed_files.append(file_info['source'])
-                    break
+        # Final sweep: by now the other pipelines have usually finished and a
+        # crashed Llama Stack is back, so retry leftovers one at a time.
+        if failed:
+            print(f"Retrying {len(failed)} file(s) in a final sweep")
+            time.sleep(30)
+            for file_path in failed:
+                if files[file_path] is not None:
+                    detach(files[file_path])
+                files[file_path], _ = attach(file_path, files[file_path], ATTACH_ATTEMPTS)
+
+        failed_files = []
+        for file_path, file_id in files.items():
+            status = final_status(file_id) if file_id else "not uploaded"
+            if status == "completed":
+                print(f"File {os.path.basename(file_path)} processed successfully")
+            else:
+                print(f"Warning: File {os.path.basename(file_path)} is {status}")
+                failed_files.append(os.path.basename(file_path))
+        uploaded_files = list(files)
 
         # A failed file leaves the knowledge base incomplete, so fail the
         # step rather than reporting the run as succeeded.
