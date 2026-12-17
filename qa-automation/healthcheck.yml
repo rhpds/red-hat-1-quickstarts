@@ -191,7 +191,8 @@
     # --- RAG knowledge bases -------------------------------------------------
     # Asking llama-stack for /v1/vector_stores only proves the stores exist.
     # The defect this gate exists for is stores that exist but hold no
-    # documents, so we count files per store and compare with the source repo.
+    # usable documents, so we count completed files per store and compare
+    # with the source repo.
 
     - name: List llama-stack vector stores
       ansible.builtin.uri:
@@ -221,29 +222,23 @@
           store_documents runs.
         quiet: true
 
-    - name: Read vector store document counts from llama-stack
-      ansible.builtin.uri:
-        url: "{{ llama_stack_url }}/vector_stores/{{ item.id }}/files?limit=100"
-        method: GET
-        status_code: [200]
-        timeout: 30
-      register: store_files
-      changed_when: false
-      loop: "{{ store_index.json.data }}"
-      loop_control:
-        label: "{{ item.name }}"
-
+    # Count only files whose embedding completed. A file whose attach failed
+    # is still listed in the store, so counting attached files let seats with
+    # failed ingestion pass this gate.
     - name: Build the vector store inventory
       ansible.builtin.set_fact:
         # Keep it a list of pairs so duplicate store names stay visible; a
         # dict would silently collapse them.
         store_list: >-
-          {{ (store_files.results | map(attribute='item.name') | list)
-             | zip(store_files.results | map(attribute='json.data') | map('length') | list)
+          {{ (store_index.json.data | map(attribute='name') | list)
+             | zip(store_index.json.data | map(attribute='file_counts') | map(attribute='completed') | list)
              | list }}
         store_map: >-
-          {{ dict((store_files.results | map(attribute='item.name') | list)
-                  | zip(store_files.results | map(attribute='json.data') | map('length') | list)) }}
+          {{ dict((store_index.json.data | map(attribute='name') | list)
+                  | zip(store_index.json.data | map(attribute='file_counts') | map(attribute='completed') | list)) }}
+        store_failed: >-
+          {{ dict((store_index.json.data | map(attribute='name') | list)
+                  | zip(store_index.json.data | map(attribute='file_counts') | map(attribute='failed') | list)) }}
 
     - name: Assert five stores exist with no duplicate names
       ansible.builtin.assert:
@@ -273,8 +268,9 @@
           - (store_map[item.key] | int) == (item.value | int)
         fail_msg: >-
           {{ item.key }} holds {{ store_map[item.key] | default('no') }}
-          documents, expected {{ item.value }}. Ingestion did not complete;
-          module 2's grounded answers will be wrong or empty.
+          completed documents ({{ store_failed[item.key] | default(0) }} failed),
+          expected {{ item.value }}. Ingestion did not complete; module 2's
+          grounded answers will be wrong or empty.
         quiet: true
       loop: "{{ expected_documents | dict2items }}"
       loop_control:
